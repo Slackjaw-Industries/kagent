@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -660,4 +661,115 @@ func TestChatUsageToGenai(t *testing.T) {
 			require.Equal(t, tt.want, chatUsageToGenai(tt.usage))
 		})
 	}
+}
+
+func TestOpenAIModelRetriesAnEmptyCompletion(t *testing.T) {
+	delays := emptyReplyDelays
+	emptyReplyDelays = []time.Duration{time.Millisecond}
+	t.Cleanup(func() { emptyReplyDelays = delays })
+
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		content := ""
+		if requests > 1 {
+			content = "reviewed"
+		}
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"`+content+`"},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+
+	client := openai.NewClient(
+		option.WithAPIKey("test"),
+		option.WithBaseURL(server.URL),
+		option.WithHTTPClient(server.Client()),
+	)
+	llm := &OpenAIModel{Config: &OpenAIConfig{Model: "gpt-4o"}, Client: client, Logger: slog.New(slog.DiscardHandler)}
+
+	var final *model.LLMResponse
+	for resp, err := range llm.GenerateContent(context.Background(), &model.LLMRequest{
+		Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "review"}}}},
+	}, false) {
+		require.NoError(t, err)
+		final = resp
+	}
+	require.Equal(t, 2, requests)
+	require.Empty(t, final.ErrorCode)
+	require.Len(t, final.Content.Parts, 1)
+	require.Equal(t, "reviewed", final.Content.Parts[0].Text)
+}
+
+func TestOpenAIModelRetriesAnEmptyStreamingCompletion(t *testing.T) {
+	delays := emptyReplyDelays
+	emptyReplyDelays = []time.Duration{time.Millisecond}
+	t.Cleanup(func() { emptyReplyDelays = delays })
+
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "text/event-stream")
+		write := func(payload string) { _, _ = io.WriteString(w, "data: "+payload+"\n\n") }
+		if requests == 1 {
+			write(`{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)
+		} else {
+			write(`{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"content":"reviewed"},"finish_reason":""}]}`)
+			write(`{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	client := openai.NewClient(
+		option.WithAPIKey("test"),
+		option.WithBaseURL(server.URL),
+		option.WithHTTPClient(server.Client()),
+	)
+	llm := &OpenAIModel{Config: &OpenAIConfig{Model: "gpt-4o"}, Client: client, Logger: slog.New(slog.DiscardHandler)}
+
+	var final *model.LLMResponse
+	for resp, err := range llm.GenerateContent(context.Background(), &model.LLMRequest{
+		Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "review"}}}},
+	}, true) {
+		require.NoError(t, err)
+		if !resp.Partial {
+			final = resp
+		}
+	}
+	require.Equal(t, 2, requests)
+	require.Empty(t, final.ErrorCode)
+	require.Len(t, final.Content.Parts, 1)
+	require.Equal(t, "reviewed", final.Content.Parts[0].Text)
+}
+
+func TestOpenAIModelFailsATurnThatStaysEmpty(t *testing.T) {
+	delays := emptyReplyDelays
+	emptyReplyDelays = []time.Duration{time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { emptyReplyDelays = delays })
+
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+
+	client := openai.NewClient(
+		option.WithAPIKey("test"),
+		option.WithBaseURL(server.URL),
+		option.WithHTTPClient(server.Client()),
+	)
+	llm := &OpenAIModel{Config: &OpenAIConfig{Model: "gpt-4o"}, Client: client, Logger: slog.New(slog.DiscardHandler)}
+
+	var final *model.LLMResponse
+	for resp, err := range llm.GenerateContent(context.Background(), &model.LLMRequest{
+		Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "review"}}}},
+	}, false) {
+		require.NoError(t, err)
+		final = resp
+	}
+	require.Equal(t, 1+len(emptyReplyDelays), requests)
+	require.Equal(t, emptyReplyErrorCode, final.ErrorCode)
+	require.Empty(t, final.Content.Parts)
 }

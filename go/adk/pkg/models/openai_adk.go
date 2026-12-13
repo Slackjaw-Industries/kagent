@@ -10,6 +10,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/packages/param"
@@ -382,7 +383,34 @@ func genaiToolsToOpenAITools(tools []*genai.Tool) []openai.ChatCompletionToolUni
 	return out
 }
 
+// emptyReplyDelays is the backoff before each re-ask of a model that answered
+// with no parts. A provider can answer 200 with nothing to read, which ADK would
+// otherwise take as the final turn and settle the task with no result.
+var emptyReplyDelays = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
+
+const emptyReplyErrorCode = "EMPTY_RESPONSE"
+
 func runStreaming(ctx context.Context, m *OpenAIModel, params openai.ChatCompletionNewParams, yield func(*model.LLMResponse, error) bool) {
+	for attempt := 0; ; attempt++ {
+		resp, complete := runStreamingOnce(ctx, m, params, yield)
+		if !complete {
+			return
+		}
+		if !isEmptyReply(resp) {
+			_ = yield(resp, nil)
+			return
+		}
+		if attempt >= len(emptyReplyDelays) {
+			_ = yield(emptyReplyFailure(), nil)
+			return
+		}
+		if !sleepForRetry(ctx, emptyReplyDelays[attempt]) {
+			return
+		}
+	}
+}
+
+func runStreamingOnce(ctx context.Context, m *OpenAIModel, params openai.ChatCompletionNewParams, yield func(*model.LLMResponse, error) bool) (*model.LLMResponse, bool) {
 	params.StreamOptions = openai.ChatCompletionStreamOptionsParam{
 		IncludeUsage: param.NewOpt(true),
 	}
@@ -411,7 +439,7 @@ func runStreaming(ctx context.Context, m *OpenAIModel, params openai.ChatComplet
 				TurnComplete: choice.FinishReason != "",
 				Content:      &genai.Content{Role: string(genai.RoleModel), Parts: []*genai.Part{{Text: delta.Content}}},
 			}, nil) {
-				return
+				return nil, false
 			}
 		}
 		for _, tc := range delta.ToolCalls {
@@ -440,10 +468,10 @@ func runStreaming(ctx context.Context, m *OpenAIModel, params openai.ChatComplet
 
 	if err := stream.Err(); err != nil {
 		if ctx.Err() == context.Canceled {
-			return
+			return nil, false
 		}
 		_ = yield(&model.LLMResponse{ErrorCode: "STREAM_ERROR", ErrorMessage: err.Error()}, nil)
-		return
+		return nil, false
 	}
 
 	// Final response: build parts in index order
@@ -482,21 +510,77 @@ func runStreaming(ctx context.Context, m *OpenAIModel, params openai.ChatComplet
 		UsageMetadata: usage,
 		Content:       &genai.Content{Role: string(genai.RoleModel), Parts: finalParts},
 	}
-	_ = yield(resp, nil)
+	return resp, true
 }
 
 func runNonStreaming(ctx context.Context, m *OpenAIModel, params openai.ChatCompletionNewParams, yield func(*model.LLMResponse, error) bool) {
-	completion, err := m.Client.Chat.Completions.New(ctx, params, openAIPassthroughOpts(ctx, m)...)
-	if err != nil {
-		yield(nil, fmt.Errorf("OpenAI chat completion request failed: %w", err))
-		return
+	for attempt := 0; ; attempt++ {
+		completion, err := m.Client.Chat.Completions.New(ctx, params, openAIPassthroughOpts(ctx, m)...)
+		if err != nil {
+			yield(nil, fmt.Errorf("OpenAI chat completion request failed: %w", err))
+			return
+		}
+		if len(completion.Choices) == 0 {
+			yield(&model.LLMResponse{ErrorCode: "API_ERROR", ErrorMessage: "No choices in response"}, nil)
+			return
+		}
+		resp := chatCompletionToLLMResponse(completion)
+		if !isEmptyReply(resp) {
+			_ = yield(resp, nil)
+			return
+		}
+		if attempt >= len(emptyReplyDelays) {
+			_ = yield(emptyReplyFailure(), nil)
+			return
+		}
+		if !sleepForRetry(ctx, emptyReplyDelays[attempt]) {
+			return
+		}
 	}
-	if len(completion.Choices) == 0 {
-		yield(&model.LLMResponse{ErrorCode: "API_ERROR", ErrorMessage: "No choices in response"}, nil)
-		return
+}
+
+// isEmptyReply reports whether resp carries nothing a caller can act on: no
+// text and no function call. Thinking parts carry text, so a thought-only turn
+// is not empty and stays with ADK's own bound on those.
+func isEmptyReply(resp *model.LLMResponse) bool {
+	if resp == nil || resp.Content == nil {
+		return true
 	}
-	resp := chatCompletionToLLMResponse(completion)
-	yield(resp, nil)
+	for _, p := range resp.Content.Parts {
+		if p == nil {
+			continue
+		}
+		if p.Text != "" || p.FunctionCall != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// emptyReplyFailure is the turn handed to ADK when a model keeps answering with
+// nothing. Its ErrorCode makes adka2a settle the task failed, so a caller's
+// retry applies instead of the task completing with no result.
+func emptyReplyFailure() *model.LLMResponse {
+	return &model.LLMResponse{
+		Partial:      false,
+		TurnComplete: true,
+		FinishReason: genai.FinishReasonOther,
+		ErrorCode:    emptyReplyErrorCode,
+		ErrorMessage: fmt.Sprintf("model returned an empty completion after %d retries", len(emptyReplyDelays)),
+		Content:      &genai.Content{Role: string(genai.RoleModel)},
+	}
+}
+
+// sleepForRetry waits d, or stops early when the invocation is cancelled.
+func sleepForRetry(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func chatCompletionToLLMResponse(completion *openai.ChatCompletion) *model.LLMResponse {
