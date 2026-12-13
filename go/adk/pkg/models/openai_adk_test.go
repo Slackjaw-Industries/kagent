@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -542,4 +544,283 @@ func TestApplyOpenAIConfigPreservesInt64(t *testing.T) {
 		require.Equal(t, seed, params.Seed.Value)
 		require.Equal(t, int64(math.MaxInt64), params.MaxCompletionTokens.Value)
 	}
+}
+
+func TestOpenAIModelRetriesAnEmptyCompletion(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		content := ""
+		if requests > 1 {
+			content = "reviewed"
+		}
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"`+content+`"},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+
+	finals, errs := collectFinals(t, context.Background(), newChatTestModel(server, []time.Duration{time.Millisecond}), false)
+	require.Empty(t, errs)
+	require.Equal(t, 2, requests)
+	require.Len(t, finals, 1)
+	require.Empty(t, finals[0].ErrorCode)
+	require.Len(t, finals[0].Content.Parts, 1)
+	require.Equal(t, "reviewed", finals[0].Content.Parts[0].Text)
+}
+
+func TestOpenAIModelRetriesAnEmptyStreamingCompletion(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "text/event-stream")
+		write := func(payload string) { _, _ = io.WriteString(w, "data: "+payload+"\n\n") }
+		if requests == 1 {
+			write(`{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)
+		} else {
+			write(`{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"content":"reviewed"},"finish_reason":""}]}`)
+			write(`{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	finals, errs := collectFinals(t, context.Background(), newChatTestModel(server, []time.Duration{time.Millisecond}), true)
+	require.Empty(t, errs)
+	require.Equal(t, 2, requests)
+	require.Len(t, finals, 1)
+	require.Empty(t, finals[0].ErrorCode)
+	require.Len(t, finals[0].Content.Parts, 1)
+	require.Equal(t, "reviewed", finals[0].Content.Parts[0].Text)
+}
+
+func TestOpenAIModelFailsATurnThatStaysEmpty(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, emptyChatReply)
+	}))
+	defer server.Close()
+
+	delays := []time.Duration{time.Millisecond, time.Millisecond}
+	finals, errs := collectFinals(t, context.Background(), newChatTestModel(server, delays), false)
+	require.Empty(t, errs)
+	require.Equal(t, 1+len(delays), requests)
+	require.Len(t, finals, 1)
+	require.Equal(t, emptyReplyErrorCode, finals[0].ErrorCode)
+	require.Empty(t, finals[0].Content.Parts)
+}
+
+func TestOpenAIModelFailsAStreamingTurnThatStaysEmpty(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: "+`{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`+"\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	delays := []time.Duration{time.Millisecond, time.Millisecond}
+	finals, errs := collectFinals(t, context.Background(), newChatTestModel(server, delays), true)
+	require.Empty(t, errs)
+	require.Equal(t, 1+len(delays), requests)
+	require.Len(t, finals, 1)
+	require.Equal(t, emptyReplyErrorCode, finals[0].ErrorCode)
+	require.Empty(t, finals[0].Content.Parts)
+}
+
+func TestOpenAIModelDoesNotRetryAToolCallReply(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`)
+	}))
+	defer server.Close()
+
+	finals, errs := collectFinals(t, context.Background(), newChatTestModel(server, []time.Duration{time.Millisecond}), false)
+	require.Empty(t, errs)
+	require.Equal(t, 1, requests)
+	require.Len(t, finals, 1)
+	require.Empty(t, finals[0].ErrorCode)
+	require.Len(t, finals[0].Content.Parts, 1)
+	require.NotNil(t, finals[0].Content.Parts[0].FunctionCall)
+	require.Equal(t, "lookup", finals[0].Content.Parts[0].FunctionCall.Name)
+}
+
+func TestOpenAIModelDoesNotRetryAToolCallStreamingReply(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: "+`{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":""}]}`+"\n\n")
+		_, _ = io.WriteString(w, "data: "+`{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`+"\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	finals, errs := collectFinals(t, context.Background(), newChatTestModel(server, []time.Duration{time.Millisecond}), true)
+	require.Empty(t, errs)
+	require.Equal(t, 1, requests)
+	require.Len(t, finals, 1)
+	require.Empty(t, finals[0].ErrorCode)
+	require.Len(t, finals[0].Content.Parts, 1)
+	require.NotNil(t, finals[0].Content.Parts[0].FunctionCall)
+	require.Equal(t, "lookup", finals[0].Content.Parts[0].FunctionCall.Name)
+}
+
+func TestOpenAIModelDoesNotRetryATruncatedEmptyReply(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":0,"total_tokens":10}}`)
+	}))
+	defer server.Close()
+
+	finals, errs := collectFinals(t, context.Background(), newChatTestModel(server, []time.Duration{time.Millisecond}), false)
+	require.Empty(t, errs)
+	require.Equal(t, 1, requests)
+	require.Len(t, finals, 1)
+	require.Equal(t, emptyReplyErrorCode, finals[0].ErrorCode)
+	require.Equal(t, genai.FinishReasonMaxTokens, finals[0].FinishReason)
+	require.NotNil(t, finals[0].UsageMetadata)
+	require.Equal(t, int32(10), finals[0].UsageMetadata.PromptTokenCount)
+}
+
+func TestOpenAIModelStopsWhenCancelledDuringBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, emptyChatReply)
+	}))
+	defer server.Close()
+
+	// The transport cancels once the client closes the response body, which is
+	// after it decoded the empty reply and before the backoff can end.
+	client := openai.NewClient(
+		option.WithAPIKey("test"),
+		option.WithBaseURL(server.URL),
+		option.WithHTTPClient(&http.Client{
+			Transport: &cancelOnCloseTransport{base: server.Client().Transport, cancel: cancel},
+		}),
+	)
+	llm := &OpenAIModel{
+		Config:      &OpenAIConfig{Model: "gpt-4o"},
+		Client:      client,
+		Logger:      slog.New(slog.DiscardHandler),
+		retryDelays: []time.Duration{time.Hour},
+	}
+	guard := time.AfterFunc(5*time.Second, cancel)
+	defer guard.Stop()
+
+	start := time.Now()
+	finals, errs := collectFinals(t, ctx, llm, false)
+	require.Empty(t, errs)
+	require.Empty(t, finals)
+	require.Equal(t, 1, requests)
+	require.Less(t, time.Since(start), 5*time.Second)
+}
+
+func TestOpenAIModelEmptyReplyBudgetExpires(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, emptyChatReply)
+	}))
+	defer server.Close()
+
+	timeout := 200 * time.Millisecond
+	client := openai.NewClient(
+		option.WithAPIKey("test"),
+		option.WithBaseURL(server.URL),
+		option.WithHTTPClient(server.Client()),
+	)
+	llm := &OpenAIModel{
+		Config: &OpenAIConfig{
+			Model:           "gpt-4o",
+			TransportConfig: TransportConfig{Timeout: &timeout},
+		},
+		Client:      client,
+		Logger:      slog.New(slog.DiscardHandler),
+		retryDelays: []time.Duration{time.Hour},
+	}
+
+	finals, errs := collectFinals(t, context.Background(), llm, false)
+	require.Empty(t, finals)
+	require.Len(t, errs, 1)
+	require.ErrorIs(t, errs[0], context.DeadlineExceeded)
+	require.Equal(t, 1, requests)
+}
+
+// collectFinals drives GenerateContent and returns the completed turns and any
+// errors it yielded, so a test asserts on the whole sequence rather than on
+// the last value seen.
+func collectFinals(t *testing.T, ctx context.Context, llm *OpenAIModel, stream bool) ([]*model.LLMResponse, []error) {
+	t.Helper()
+	var finals []*model.LLMResponse
+	var errs []error
+	for resp, err := range llm.GenerateContent(ctx, &model.LLMRequest{
+		Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "review"}}}},
+	}, stream) {
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !resp.Partial {
+			finals = append(finals, resp)
+		}
+	}
+	return finals, errs
+}
+
+func newChatTestModel(server *httptest.Server, delays []time.Duration) *OpenAIModel {
+	client := openai.NewClient(
+		option.WithAPIKey("test"),
+		option.WithBaseURL(server.URL),
+		option.WithHTTPClient(server.Client()),
+	)
+	return &OpenAIModel{
+		Config:      &OpenAIConfig{Model: "gpt-4o"},
+		Client:      client,
+		Logger:      slog.New(slog.DiscardHandler),
+		retryDelays: delays,
+	}
+}
+
+// emptyChatReply is a chat completion carrying no text and no tool call.
+const emptyChatReply = `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}`
+
+// cancelOnCloseTransport cancels the invocation once the response body is
+// closed, so a test knows the client consumed the reply before the loop backs
+// off; openai-go closes the body after decoding it.
+type cancelOnCloseTransport struct {
+	base   http.RoundTripper
+	cancel context.CancelFunc
+}
+
+func (t *cancelOnCloseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: t.cancel}
+	return resp, nil
+}
+
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (b *cancelOnCloseBody) Close() error {
+	b.once.Do(b.cancel)
+	return b.ReadCloser.Close()
 }
