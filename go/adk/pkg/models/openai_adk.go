@@ -588,6 +588,7 @@ func runWithEmptyReplyRetry(
 			return
 		}
 		if !isEmptyReply(resp) {
+			resp.UsageMetadata = addUsage(usage, resp.UsageMetadata)
 			_ = yield(resp, nil)
 			return
 		}
@@ -649,13 +650,9 @@ func emptyReplyDeterministicReason(resp *model.LLMResponse) string {
 	case genai.FinishReasonMaxTokens, genai.FinishReasonSafety:
 		return "finish reason " + string(resp.FinishReason)
 	}
-	if u := resp.UsageMetadata; u != nil && isEmptyReply(resp) {
-		if u.ThoughtsTokenCount > 0 {
-			return fmt.Sprintf("%d reasoning tokens with no content", u.ThoughtsTokenCount)
-		}
-		if u.CandidatesTokenCount > 0 {
-			return fmt.Sprintf("%d output tokens with no content", u.CandidatesTokenCount)
-		}
+	if u := resp.UsageMetadata; u != nil && isEmptyReply(resp) &&
+		u.ThoughtsTokenCount > 0 {
+		return fmt.Sprintf("%d reasoning tokens with no content", u.ThoughtsTokenCount)
 	}
 	return ""
 }
