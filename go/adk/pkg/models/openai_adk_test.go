@@ -807,6 +807,24 @@ func TestOpenAIModelDoesNotRetryATruncatedEmptyReply(t *testing.T) {
 	require.Equal(t, int32(10), finals[0].UsageMetadata.PromptTokenCount)
 }
 
+func TestOpenAIModelDoesNotRetryAReasoningOnlyReply(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":50,"total_tokens":60,"completion_tokens_details":{"reasoning_tokens":50}}}`)
+	}))
+	defer server.Close()
+
+	finals, errs := collectFinals(t, context.Background(), newChatTestModel(server, []time.Duration{time.Millisecond}), false)
+	require.Empty(t, errs)
+	require.Equal(t, 1, requests)
+	require.Len(t, finals, 1)
+	require.Equal(t, emptyReplyErrorCode, finals[0].ErrorCode)
+	require.NotNil(t, finals[0].UsageMetadata)
+	require.Equal(t, int32(50), finals[0].UsageMetadata.ThoughtsTokenCount)
+}
+
 func TestOpenAIModelStopsWhenCancelledDuringBackoff(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

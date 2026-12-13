@@ -76,6 +76,35 @@ func TestOpenAIModelResponsesFailsAStreamingTurnThatStaysEmpty(t *testing.T) {
 	require.Len(t, finals, 1)
 	require.Equal(t, emptyReplyErrorCode, finals[0].ErrorCode)
 	require.Empty(t, finals[0].Content.Parts)
+	// Every attempt was billed, so the failed turn reports the total.
+	require.NotNil(t, finals[0].UsageMetadata)
+	require.Equal(t, int32(10*(1+len(delays))), finals[0].UsageMetadata.PromptTokenCount)
+	require.Equal(t, int32(10*(1+len(delays))), finals[0].UsageMetadata.TotalTokenCount)
+}
+
+func TestOpenAIModelResponsesRetriesAnEmptyStreamingTurn(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "text/event-stream")
+		if requests == 1 {
+			_, _ = io.WriteString(w, "data: "+`{"type":"response.completed","sequence_number":1,"response":`+emptyResponsesReply+`}`+"\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			return
+		}
+		_, _ = io.WriteString(w, "data: "+`{"type":"response.output_text.delta","content_index":0,"delta":"reviewed","item_id":"msg_1","output_index":0,"sequence_number":1,"logprobs":[]}`+"\n\n")
+		_, _ = io.WriteString(w, "data: "+`{"type":"response.completed","sequence_number":2,"response":{"id":"resp_2","object":"response","created_at":1,"status":"completed","model":"gpt-4o","output":[],"usage":{"input_tokens":10,"output_tokens":1,"total_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}}}`+"\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	finals, errs := collectFinals(t, context.Background(), newResponsesTestModel(server, []time.Duration{time.Millisecond}), true)
+	require.Empty(t, errs)
+	require.Equal(t, 2, requests)
+	require.Len(t, finals, 1)
+	require.Empty(t, finals[0].ErrorCode)
+	require.Len(t, finals[0].Content.Parts, 1)
+	require.Equal(t, "reviewed", finals[0].Content.Parts[0].Text)
 }
 
 func TestOpenAIModelResponsesDoesNotRetryAToolCallReply(t *testing.T) {
