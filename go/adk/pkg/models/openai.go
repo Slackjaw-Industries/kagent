@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -66,6 +67,9 @@ type OpenAIModel struct {
 	Client  openai.Client
 	IsAzure bool
 	Logger  *slog.Logger
+	// retryDelays overrides emptyReplyDelays, the backoff between re-asks of an
+	// empty reply. Nil uses the package defaults; tests set it per model.
+	retryDelays []time.Duration
 }
 
 // NewOpenAIModel creates a new OpenAI model instance.

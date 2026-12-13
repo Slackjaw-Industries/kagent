@@ -308,13 +308,14 @@ func runResponsesNonStreaming(
 	params responses.ResponseNewParams,
 	yield func(*model.LLMResponse, error) bool,
 ) {
-	resp, err := m.Client.Responses.New(ctx, params, openAIPassthroughOpts(ctx, m)...)
-	if err != nil {
-		yield(nil, fmt.Errorf("OpenAI responses request failed: %w", err))
-		return
-	}
-	out := responseToLLMResponse(resp)
-	yield(out, nil)
+	runWithEmptyReplyRetry(ctx, m, yield, func(ctx context.Context) (*model.LLMResponse, bool) {
+		resp, err := m.Client.Responses.New(ctx, params, openAIPassthroughOpts(ctx, m)...)
+		if err != nil {
+			yield(nil, fmt.Errorf("OpenAI responses request failed: %w", err))
+			return nil, false
+		}
+		return responseToLLMResponse(resp), true
+	})
 }
 
 func runResponsesStreaming(
@@ -323,6 +324,17 @@ func runResponsesStreaming(
 	params responses.ResponseNewParams,
 	yield func(*model.LLMResponse, error) bool,
 ) {
+	runWithEmptyReplyRetry(ctx, m, yield, func(ctx context.Context) (*model.LLMResponse, bool) {
+		return runResponsesStreamingOnce(ctx, m, params, yield)
+	})
+}
+
+func runResponsesStreamingOnce(
+	ctx context.Context,
+	m *OpenAIModel,
+	params responses.ResponseNewParams,
+	yield func(*model.LLMResponse, error) bool,
+) (*model.LLMResponse, bool) {
 	stream := m.Client.Responses.NewStreaming(ctx, params, openAIPassthroughOpts(ctx, m)...)
 	defer stream.Close()
 
@@ -348,7 +360,7 @@ func runResponsesStreaming(
 					Parts: []*genai.Part{{Text: v.Delta}},
 				},
 			}, nil) {
-				return
+				return nil, false
 			}
 		case responses.ResponseOutputItemDoneEvent:
 			if fc, ok := v.Item.AsAny().(responses.ResponseFunctionToolCall); ok {
@@ -376,10 +388,10 @@ func runResponsesStreaming(
 
 	if err := stream.Err(); err != nil {
 		if ctx.Err() == context.Canceled {
-			return
+			return nil, false
 		}
 		_ = yield(&model.LLMResponse{ErrorCode: "STREAM_ERROR", ErrorMessage: err.Error()}, nil)
-		return
+		return nil, false
 	}
 
 	finalParts := make([]*genai.Part, 0, 1+len(toolCallOrder))
@@ -397,7 +409,7 @@ func runResponsesStreaming(
 		UsageMetadata: usage,
 		Content:       &genai.Content{Role: string(genai.RoleModel), Parts: finalParts},
 	}
-	_ = yield(out, nil)
+	return out, true
 }
 
 func responseToLLMResponse(resp *responses.Response) *model.LLMResponse {
