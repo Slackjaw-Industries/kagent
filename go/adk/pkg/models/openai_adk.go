@@ -391,23 +391,9 @@ var emptyReplyDelays = []time.Duration{time.Second, 2 * time.Second, 4 * time.Se
 const emptyReplyErrorCode = "EMPTY_RESPONSE"
 
 func runStreaming(ctx context.Context, m *OpenAIModel, params openai.ChatCompletionNewParams, yield func(*model.LLMResponse, error) bool) {
-	for attempt := 0; ; attempt++ {
-		resp, complete := runStreamingOnce(ctx, m, params, yield)
-		if !complete {
-			return
-		}
-		if !isEmptyReply(resp) {
-			_ = yield(resp, nil)
-			return
-		}
-		if attempt >= len(emptyReplyDelays) {
-			_ = yield(emptyReplyFailure(), nil)
-			return
-		}
-		if !sleepForRetry(ctx, emptyReplyDelays[attempt]) {
-			return
-		}
-	}
+	runWithEmptyReplyRetry(ctx, m, yield, func(ctx context.Context) (*model.LLMResponse, bool) {
+		return runStreamingOnce(ctx, m, params, yield)
+	})
 }
 
 func runStreamingOnce(ctx context.Context, m *OpenAIModel, params openai.ChatCompletionNewParams, yield func(*model.LLMResponse, error) bool) (*model.LLMResponse, bool) {
@@ -514,34 +500,79 @@ func runStreamingOnce(ctx context.Context, m *OpenAIModel, params openai.ChatCom
 }
 
 func runNonStreaming(ctx context.Context, m *OpenAIModel, params openai.ChatCompletionNewParams, yield func(*model.LLMResponse, error) bool) {
+	runWithEmptyReplyRetry(ctx, m, yield, func(ctx context.Context) (*model.LLMResponse, bool) {
+		return runNonStreamingOnce(ctx, m, params, yield)
+	})
+}
+
+func runNonStreamingOnce(ctx context.Context, m *OpenAIModel, params openai.ChatCompletionNewParams, yield func(*model.LLMResponse, error) bool) (*model.LLMResponse, bool) {
+	completion, err := m.Client.Chat.Completions.New(ctx, params, openAIPassthroughOpts(ctx, m)...)
+	if err != nil {
+		yield(nil, fmt.Errorf("OpenAI chat completion request failed: %w", err))
+		return nil, false
+	}
+	if len(completion.Choices) == 0 {
+		yield(&model.LLMResponse{ErrorCode: "API_ERROR", ErrorMessage: "No choices in response"}, nil)
+		return nil, false
+	}
+	return chatCompletionToLLMResponse(completion), true
+}
+
+// emptyReplyBackoff is the backoff before each re-ask, read per model so a
+// test sets it on its own instance instead of mutating package state.
+func (m *OpenAIModel) emptyReplyBackoff() []time.Duration {
+	if m != nil && m.retryDelays != nil {
+		return m.retryDelays
+	}
+	return emptyReplyDelays
+}
+
+// retryTimeout is the whole budget for the re-ask loop: each attempt otherwise
+// draws the full per-request timeout, so an upstream answering slowly and
+// empty could hold one turn for every attempt in a row plus the backoff.
+func (m *OpenAIModel) retryTimeout() time.Duration {
+	if m != nil && m.Config != nil && m.Config.Timeout != nil {
+		return *m.Config.Timeout
+	}
+	return defaultTimeout
+}
+
+// runWithEmptyReplyRetry re-asks the model until it answers with something a
+// caller can act on, then hands that turn over. ask reports whether the
+// invocation continues; a model that keeps answering empty is reported as
+// emptyReplyFailure, so the task fails instead of completing with no result.
+func runWithEmptyReplyRetry(
+	ctx context.Context,
+	m *OpenAIModel,
+	yield func(*model.LLMResponse, error) bool,
+	ask func(context.Context) (*model.LLMResponse, bool),
+) {
+	delays := m.emptyReplyBackoff()
+	ctx, cancel := context.WithTimeout(ctx, m.retryTimeout())
+	defer cancel()
 	for attempt := 0; ; attempt++ {
-		completion, err := m.Client.Chat.Completions.New(ctx, params, openAIPassthroughOpts(ctx, m)...)
-		if err != nil {
-			yield(nil, fmt.Errorf("OpenAI chat completion request failed: %w", err))
+		resp, complete := ask(ctx)
+		if !complete {
 			return
 		}
-		if len(completion.Choices) == 0 {
-			yield(&model.LLMResponse{ErrorCode: "API_ERROR", ErrorMessage: "No choices in response"}, nil)
-			return
-		}
-		resp := chatCompletionToLLMResponse(completion)
 		if !isEmptyReply(resp) {
 			_ = yield(resp, nil)
 			return
 		}
-		if attempt >= len(emptyReplyDelays) {
-			_ = yield(emptyReplyFailure(), nil)
+		if attempt >= len(delays) || emptyReplyIsDeterministic(resp) {
+			_ = yield(emptyReplyFailure(resp, len(delays)), nil)
 			return
 		}
-		if !sleepForRetry(ctx, emptyReplyDelays[attempt]) {
+		if !sleepForRetry(ctx, delays[attempt]) {
+			reportContextError(ctx, yield)
 			return
 		}
 	}
 }
 
 // isEmptyReply reports whether resp carries nothing a caller can act on: no
-// text and no function call. Thinking parts carry text, so a thought-only turn
-// is not empty and stays with ADK's own bound on those.
+// text and no function call. A thought part would count through its Text, and
+// this client never marks one, so text and function calls are the whole reply.
 func isEmptyReply(resp *model.LLMResponse) bool {
 	if resp == nil || resp.Content == nil {
 		return true
@@ -557,17 +588,56 @@ func isEmptyReply(resp *model.LLMResponse) bool {
 	return true
 }
 
+// emptyReplyIsDeterministic reports whether re-asking cannot change the
+// answer: a completion cut short by the token limit or a content filter
+// repeats as-is, so it is reported rather than spending another billed call.
+func emptyReplyIsDeterministic(resp *model.LLMResponse) bool {
+	if resp == nil {
+		return false
+	}
+	switch resp.FinishReason {
+	case genai.FinishReasonMaxTokens, genai.FinishReasonSafety:
+		return true
+	}
+	return false
+}
+
 // emptyReplyFailure is the turn handed to ADK when a model keeps answering with
 // nothing. Its ErrorCode makes adka2a settle the task failed, so a caller's
-// retry applies instead of the task completing with no result.
-func emptyReplyFailure() *model.LLMResponse {
+// retry applies instead of the task completing with no result. The last empty
+// reply's finish reason and usage come along, so a truncation or a content
+// filter stays visible rather than folding into a generic failure.
+func emptyReplyFailure(last *model.LLMResponse, retries int) *model.LLMResponse {
+	finishReason := genai.FinishReasonOther
+	var usage *genai.GenerateContentResponseUsageMetadata
+	message := fmt.Sprintf("model returned an empty completion after %d retries", retries)
+	if last != nil {
+		if last.FinishReason != "" {
+			finishReason = last.FinishReason
+		}
+		usage = last.UsageMetadata
+		if emptyReplyIsDeterministic(last) {
+			message = fmt.Sprintf("model returned an empty completion with finish reason %q", string(last.FinishReason))
+		}
+	}
 	return &model.LLMResponse{
-		Partial:      false,
-		TurnComplete: true,
-		FinishReason: genai.FinishReasonOther,
-		ErrorCode:    emptyReplyErrorCode,
-		ErrorMessage: fmt.Sprintf("model returned an empty completion after %d retries", len(emptyReplyDelays)),
-		Content:      &genai.Content{Role: string(genai.RoleModel)},
+		Partial:       false,
+		TurnComplete:  true,
+		FinishReason:  finishReason,
+		UsageMetadata: usage,
+		ErrorCode:     emptyReplyErrorCode,
+		ErrorMessage:  message,
+		Content:       &genai.Content{Role: string(genai.RoleModel)},
+	}
+}
+
+// reportContextError ends a loop cut short by a context error. A cancelled
+// invocation ends silently; anything else, a deadline included, is handed to
+// the caller, because ending with no event settles the task completed with no
+// result.
+func reportContextError(ctx context.Context, yield func(*model.LLMResponse, error) bool) {
+	if err := ctx.Err(); err != nil && err != context.Canceled {
+		_ = yield(nil, err)
 	}
 }
 

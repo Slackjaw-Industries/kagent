@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -18,6 +19,83 @@ import (
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
 )
+
+func newResponsesTestModel(server *httptest.Server, delays []time.Duration) *OpenAIModel {
+	client := openai.NewClient(
+		option.WithAPIKey("test"),
+		option.WithBaseURL(server.URL),
+		option.WithHTTPClient(server.Client()),
+	)
+	return &OpenAIModel{
+		Config:      &OpenAIConfig{Model: "gpt-4o", APIFormat: OpenAIAPIFormatResponses},
+		Client:      client,
+		Logger:      slog.New(slog.DiscardHandler),
+		retryDelays: delays,
+	}
+}
+
+// emptyResponsesReply is a responses turn carrying no text and no tool call.
+const emptyResponsesReply = `{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-4o","output":[],"usage":{"input_tokens":10,"output_tokens":0,"total_tokens":10,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}}`
+
+func TestOpenAIModelResponsesRetriesAnEmptyCompletion(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		if requests == 1 {
+			_, _ = io.WriteString(w, emptyResponsesReply)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-4o","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"reviewed","annotations":[]}]}],"usage":{"input_tokens":10,"output_tokens":1,"total_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}}`)
+	}))
+	defer server.Close()
+
+	finals, errs := collectFinals(t, context.Background(), newResponsesTestModel(server, []time.Duration{time.Millisecond}), false)
+	require.Empty(t, errs)
+	require.Equal(t, 2, requests)
+	require.Len(t, finals, 1)
+	require.Empty(t, finals[0].ErrorCode)
+	require.Len(t, finals[0].Content.Parts, 1)
+	require.Equal(t, "reviewed", finals[0].Content.Parts[0].Text)
+}
+
+func TestOpenAIModelResponsesFailsAStreamingTurnThatStaysEmpty(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: "+`{"type":"response.completed","sequence_number":1,"response":`+emptyResponsesReply+`}`+"\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	delays := []time.Duration{time.Millisecond, time.Millisecond}
+	finals, errs := collectFinals(t, context.Background(), newResponsesTestModel(server, delays), true)
+	require.Empty(t, errs)
+	require.Equal(t, 1+len(delays), requests)
+	require.Len(t, finals, 1)
+	require.Equal(t, emptyReplyErrorCode, finals[0].ErrorCode)
+	require.Empty(t, finals[0].Content.Parts)
+}
+
+func TestOpenAIModelResponsesDoesNotRetryAToolCallReply(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-4o","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"{}","status":"completed"}]}`)
+	}))
+	defer server.Close()
+
+	finals, errs := collectFinals(t, context.Background(), newResponsesTestModel(server, []time.Duration{time.Millisecond}), false)
+	require.Empty(t, errs)
+	require.Equal(t, 1, requests)
+	require.Len(t, finals, 1)
+	require.Empty(t, finals[0].ErrorCode)
+	require.Len(t, finals[0].Content.Parts, 1)
+	require.NotNil(t, finals[0].Content.Parts[0].FunctionCall)
+	require.Equal(t, "lookup", finals[0].Content.Parts[0].FunctionCall.Name)
+}
 
 func TestGenaiContentsToResponsesInput(t *testing.T) {
 	t.Run("user text and system instruction", func(t *testing.T) {
