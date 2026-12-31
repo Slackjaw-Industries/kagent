@@ -1,10 +1,10 @@
 # Prepared repository workspaces
 
-`Agent` and `SandboxTemplate` can select an initial Git
-repository. Kagent checks it out into `/data/workspace` during golden preparation,
-before runtime readiness. Substrate captures the checkout in its VOLUMES snapshot;
-new instances receive independent writable copies before their first turn or
-guest operation. Repository setup is independent of the agent's prompt.
+The `Agent` and `SandboxTemplate` resources can select initial Git repositories.
+Kagent checks them out during golden preparation, before runtime readiness.
+Substrate captures the checkouts in its VOLUMES snapshot; new instances receive
+independent writable copies before their first turn or guest operation.
+Repository setup is independent of the agent's prompt.
 
 Use a full commit SHA for reproducible source contents. A branch or tag is resolved
 when the runtime is prepared; newly created Sessions and Sandboxes can therefore
@@ -27,8 +27,13 @@ spec:
 ```
 
 The same `spec.workspace.repositories` list applies to SandboxTemplates. It
-currently accepts at most one repository, which becomes the working directory at
-`/data/workspace`. An omitted or empty list selects an empty initial workspace.
+accepts up to 8 repositories. The first repository is checked out directly into
+`/data/workspace`, which remains the working directory. Every further repository
+must set `path`, a relative directory under `/data`, and is checked out at
+`/data/<path>` beside it. Paths must not be absolute or contain `.` or `..`
+segments, and must be unique and non-nested. Each repository keeps its own `ref`
+and credential. A failed fetch of any repository fails the preparation. An
+omitted or empty list selects an empty initial workspace.
 
 Repository selection belongs to the concrete Agent. AgentTemplates contain reusable
 behavior and have no workspace field, including when used inline. Several Agents
@@ -37,10 +42,11 @@ root Agent's disk.
 
 ## Commit selection
 
-`ref` is a required full commit SHA, branch, or tag. Preparation fetches that ref and
-checks out its commit with detached HEAD, retaining `.git`. New Sessions and
-Sandboxes reuse the prepared commit even if the branch moves. There is no fetch
-at Session creation, first turn, resume, or checkpoint fork.
+`ref` is a required full commit SHA, branch, or tag for each repository.
+Preparation fetches each ref and checks out its commit with detached HEAD,
+retaining `.git`. New Sessions and Sandboxes reuse the prepared commits even if
+a branch moves. There is no fetch at Session creation, first turn, resume, or
+checkpoint fork.
 Both SHA-1 and SHA-256 Git repositories are supported.
 
 For example, if `main` points to commit A during preparation and later advances
@@ -82,9 +88,9 @@ bundle under `/data/kagent/bootstrap`, then initializes the workspace before
 readiness. Restores reuse both the bundle and the checkout. Standalone Sandbox
 uses its managed guest's compiled startup configuration and has no Agent bundle.
 
-The shared Go runtime initializer stages a checkout on the durable filesystem and publishes
+The shared Go runtime initializer stages each checkout on the durable filesystem and publishes
 it before readiness. A receipt in `/data/.kagent-workspace/complete.json` records
-the source fingerprint and original commit. Interrupted publication can resume;
+the source fingerprint and original commits. Interrupted publication can resume;
 unexpected nonempty files without a receipt cause initialization to fail.
 
 The receipt sits outside the checkout. Restarts preserve changed HEAD, edited and
@@ -151,7 +157,7 @@ Sandbox tools images must contain Git. The managed guest is mounted as an
 executable volume, so Git in the guest image is not available to a different
 tools image. Missing Git fails preparation. Checkout has a three-minute timeout
 within a four-minute platform wakeup probe. Submodules, LFS downloads, dependency
-installation, setup scripts, SSH, and multiple repositories are not implemented.
+installation, setup scripts, and SSH are not implemented.
 
 The kagent installer enables the `GoldenEgressPolicy` and
 `PerTemplateSnapshotLocation` previews in Substrate. Substrate installs golden
@@ -163,5 +169,5 @@ also covers image downloads and boot time; operators need to account for those
 costs when configuring it. The current workers can still wait for the full probe
 window after an early application exit. Shared retries do not shorten that
 failure-detection interval.
-The original commit can be read from the receipt; no public resolved-commit
+The original commits can be read from the receipt; no public resolved-commit
 status is synthesized from a mutable ref.

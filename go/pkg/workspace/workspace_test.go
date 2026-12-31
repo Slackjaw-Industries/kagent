@@ -405,3 +405,100 @@ func TestMissingGitDoesNotPublishWorkspace(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(root, stateDirectory, "complete.json"))
 	require.NoDirExists(t, Path(root))
 }
+
+func TestInitializeMultipleRepositories(t *testing.T) {
+	first := repository(t, true, "sha1")
+	second := repository(t, true, "sha1")
+	secondWork := filepath.Join(second.root, "work")
+	runGit(t, secondWork, "checkout", "-b", "release")
+	require.NoError(t, os.WriteFile(filepath.Join(secondWork, "release.txt"), []byte("release\n"), 0o644))
+	runGit(t, secondWork, "add", ".")
+	runGit(t, secondWork, "commit", "-s", "-m", "release")
+	secondCommit := runGit(t, secondWork, "rev-parse", "HEAD")
+	runGit(t, secondWork, "push", filepath.Join(second.root, "repo.git"), "release")
+	require.NotEqual(t, first.commit, secondCommit)
+	ca1, err := os.ReadFile(filepath.Join(first.root, "ca.pem"))
+	require.NoError(t, err)
+	ca2, err := os.ReadFile(filepath.Join(second.root, "ca.pem"))
+	require.NoError(t, err)
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	require.NoError(t, os.WriteFile(caPath, append(ca1, ca2...), 0o600))
+	t.Setenv("GIT_SSL_CAINFO", caPath)
+	config := &configv1.GitWorkspaceConfig{
+		Url: configURL(first), Ref: "main", Authorization: true,
+		AdditionalRepositories: []*configv1.GitWorkspaceRepository{{
+			Url: configURL(second), Ref: "release", Authorization: true, Path: "services/second",
+		}},
+	}
+	root := t.TempDir()
+	require.NoError(t, Initialize(t.Context(), root, config))
+	require.Equal(t, first.commit, runGit(t, Path(root), "rev-parse", "HEAD"))
+	secondDir := filepath.Join(root, "services", "second")
+	require.Equal(t, secondCommit, runGit(t, secondDir, "rev-parse", "HEAD"))
+	require.FileExists(t, filepath.Join(secondDir, "release.txt"))
+	beforeFirst, beforeSecond := first.requests.Load(), second.requests.Load()
+	require.Positive(t, beforeFirst)
+	require.Positive(t, beforeSecond)
+	require.NoError(t, Initialize(t.Context(), root, config))
+	require.Equal(t, beforeFirst, first.requests.Load())
+	require.Equal(t, beforeSecond, second.requests.Load())
+}
+
+func configURL(fixture repositoryFixture) string {
+	return fixture.config.Url
+}
+
+func TestValidateRepositoryPaths(t *testing.T) {
+	extra := func(path string) *configv1.GitWorkspaceRepository {
+		return &configv1.GitWorkspaceRepository{Url: "https://github.com/org/other.git", Ref: "main", Path: path}
+	}
+	config := func(paths ...string) *configv1.GitWorkspaceConfig {
+		result := &configv1.GitWorkspaceConfig{Url: "https://github.com/org/repo.git", Ref: "main"}
+		for _, path := range paths {
+			result.AdditionalRepositories = append(result.AdditionalRepositories, extra(path))
+		}
+		return result
+	}
+	for _, test := range []struct {
+		name   string
+		config *configv1.GitWorkspaceConfig
+		want   string
+	}{
+		{"single", &configv1.GitWorkspaceConfig{Url: "https://github.com/org/repo.git", Ref: "main"}, ""},
+		{"two", config("other"), ""},
+		{"eight", config("a", "b", "c", "d", "e", "f", "g"), ""},
+		{"traversal", config("../escape"), "path"},
+		{"absolute", config("/absolute"), "path"},
+		{"dot segment", config("other/../escape"), "path"},
+		{"duplicate workspace", config("workspace"), "reserved"},
+		{"duplicate", config("other", "other"), "duplicated"},
+		{"nested", config("other", "other/inner"), "nested"},
+		{"state directory", config(".kagent-workspace"), "path"},
+		{"empty path", config(""), "path"},
+		{"over the bound", config("a", "b", "c", "d", "e", "f", "g", "h"), "at most 8"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := Validate(test.config)
+			if test.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, test.want)
+		})
+	}
+}
+
+func TestInitializeFailsWhenAnyRepositoryFails(t *testing.T) {
+	fixture := repository(t, false, "sha1")
+	config := &configv1.GitWorkspaceConfig{
+		Url: fixture.config.Url, Ref: "main",
+		AdditionalRepositories: []*configv1.GitWorkspaceRepository{{
+			Url: fixture.config.Url, Ref: "missing-ref", Path: "other",
+		}},
+	}
+	root := t.TempDir()
+	require.ErrorContains(t, Initialize(t.Context(), root, config), "fetch workspace ref")
+	require.NoFileExists(t, filepath.Join(root, stateDirectory, "complete.json"))
+	require.NoDirExists(t, Path(root))
+	require.NoDirExists(t, filepath.Join(root, "other"))
+}

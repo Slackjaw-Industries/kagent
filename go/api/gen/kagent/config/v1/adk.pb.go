@@ -3001,16 +3001,20 @@ func (x *ADKRuntimeConfig) GetBuiltinTools() *BuiltinToolsConfig {
 	return nil
 }
 
-// GitWorkspaceConfig initializes a private repository before golden readiness.
+// GitWorkspaceConfig initializes private repositories before golden readiness.
 // It contains no credentials. Authorization is an inert header replaced by the
-// golden actor's egress gateway. Restored instances reuse the saved checkout.
+// golden actor's egress gateway. Restored instances reuse the saved checkouts.
+// The first repository is described by url, ref, and authorization and is
+// checked out directly into /data/workspace. Additional repositories are
+// checked out beside it under /data, each at its explicit path.
 type GitWorkspaceConfig struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Url           string                 `protobuf:"bytes,1,opt,name=url,proto3" json:"url,omitempty"`
-	Ref           string                 `protobuf:"bytes,2,opt,name=ref,proto3" json:"ref,omitempty"`
-	Authorization bool                   `protobuf:"varint,3,opt,name=authorization,proto3" json:"authorization,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state                  protoimpl.MessageState    `protogen:"open.v1"`
+	Url                    string                    `protobuf:"bytes,1,opt,name=url,proto3" json:"url,omitempty"`
+	Ref                    string                    `protobuf:"bytes,2,opt,name=ref,proto3" json:"ref,omitempty"`
+	Authorization          bool                      `protobuf:"varint,3,opt,name=authorization,proto3" json:"authorization,omitempty"`
+	AdditionalRepositories []*GitWorkspaceRepository `protobuf:"bytes,4,rep,name=additional_repositories,json=additionalRepositories,proto3" json:"additional_repositories,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *GitWorkspaceConfig) Reset() {
@@ -3062,6 +3066,83 @@ func (x *GitWorkspaceConfig) GetAuthorization() bool {
 		return x.Authorization
 	}
 	return false
+}
+
+func (x *GitWorkspaceConfig) GetAdditionalRepositories() []*GitWorkspaceRepository {
+	if x != nil {
+		return x.AdditionalRepositories
+	}
+	return nil
+}
+
+// GitWorkspaceRepository is an additional repository checked out beside the
+// first repository at /data/workspace.
+type GitWorkspaceRepository struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Url           string                 `protobuf:"bytes,1,opt,name=url,proto3" json:"url,omitempty"`
+	Ref           string                 `protobuf:"bytes,2,opt,name=ref,proto3" json:"ref,omitempty"`
+	Authorization bool                   `protobuf:"varint,3,opt,name=authorization,proto3" json:"authorization,omitempty"`
+	Path          string                 `protobuf:"bytes,4,opt,name=path,proto3" json:"path,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GitWorkspaceRepository) Reset() {
+	*x = GitWorkspaceRepository{}
+	mi := &file_kagent_config_v1_adk_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GitWorkspaceRepository) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GitWorkspaceRepository) ProtoMessage() {}
+
+func (x *GitWorkspaceRepository) ProtoReflect() protoreflect.Message {
+	mi := &file_kagent_config_v1_adk_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GitWorkspaceRepository.ProtoReflect.Descriptor instead.
+func (*GitWorkspaceRepository) Descriptor() ([]byte, []int) {
+	return file_kagent_config_v1_adk_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *GitWorkspaceRepository) GetUrl() string {
+	if x != nil {
+		return x.Url
+	}
+	return ""
+}
+
+func (x *GitWorkspaceRepository) GetRef() string {
+	if x != nil {
+		return x.Ref
+	}
+	return ""
+}
+
+func (x *GitWorkspaceRepository) GetAuthorization() bool {
+	if x != nil {
+		return x.Authorization
+	}
+	return false
+}
+
+func (x *GitWorkspaceRepository) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
 }
 
 var File_kagent_config_v1_adk_proto protoreflect.FileDescriptor
@@ -3403,11 +3484,17 @@ const file_kagent_config_v1_adk_proto_rawDesc = "" +
 	"\"runtime.telemetry.service_identity\x12bruntime telemetry resource_attributes must not override compiled service.name or service.namespace\x1ac!('service.name' in this.resource_attributes) && !('service.namespace' in this.resource_attributes)R\ttelemetry\x12I\n" +
 	"\rbuiltin_tools\x18\v \x01(\v2$.kagent.config.v1.BuiltinToolsConfigR\fbuiltinToolsB\a\n" +
 	"\x05_portB\x15\n" +
-	"\x13_max_content_length\"\x9f\x01\n" +
+	"\x13_max_content_length\"\x8c\x02\n" +
 	"\x12GitWorkspaceConfig\x12&\n" +
 	"\x03url\x18\x01 \x01(\tB\x14\xbaH\x11r\x0f\x10\x01\x18\x80\x10:\bhttps://R\x03url\x12;\n" +
 	"\x03ref\x18\x02 \x01(\tB)\xbaH&r$\x10\x01\x18\x80\x022\x1d^[A-Za-z0-9][A-Za-z0-9._/-]*$R\x03ref\x12$\n" +
-	"\rauthorization\x18\x03 \x01(\bR\rauthorization*f\n" +
+	"\rauthorization\x18\x03 \x01(\bR\rauthorization\x12k\n" +
+	"\x17additional_repositories\x18\x04 \x03(\v2(.kagent.config.v1.GitWorkspaceRepositoryB\b\xbaH\x05\x92\x01\x02\x10\aR\x16additionalRepositories\"\xff\x01\n" +
+	"\x16GitWorkspaceRepository\x12&\n" +
+	"\x03url\x18\x01 \x01(\tB\x14\xbaH\x11r\x0f\x10\x01\x18\x80\x10:\bhttps://R\x03url\x12;\n" +
+	"\x03ref\x18\x02 \x01(\tB)\xbaH&r$\x10\x01\x18\x80\x022\x1d^[A-Za-z0-9][A-Za-z0-9._/-]*$R\x03ref\x12$\n" +
+	"\rauthorization\x18\x03 \x01(\bR\rauthorization\x12Z\n" +
+	"\x04path\x18\x04 \x01(\tBF\xbaHCrA\x10\x01\x18\xff\x012:^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$R\x04path*f\n" +
 	"\fADKAgentMode\x12\x1e\n" +
 	"\x1aADK_AGENT_MODE_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16ADK_AGENT_MODE_HANDOFF\x10\x01\x12\x1a\n" +
@@ -3426,7 +3513,7 @@ func file_kagent_config_v1_adk_proto_rawDescGZIP() []byte {
 }
 
 var file_kagent_config_v1_adk_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_kagent_config_v1_adk_proto_msgTypes = make([]protoimpl.MessageInfo, 42)
+var file_kagent_config_v1_adk_proto_msgTypes = make([]protoimpl.MessageInfo, 43)
 var file_kagent_config_v1_adk_proto_goTypes = []any{
 	(ADKAgentMode)(0),                  // 0: kagent.config.v1.ADKAgentMode
 	(*ADKConfig)(nil),                  // 1: kagent.config.v1.ADKConfig
@@ -3465,16 +3552,17 @@ var file_kagent_config_v1_adk_proto_goTypes = []any{
 	(*ADKPluginS3Source)(nil),          // 34: kagent.config.v1.ADKPluginS3Source
 	(*ADKRuntimeConfig)(nil),           // 35: kagent.config.v1.ADKRuntimeConfig
 	(*GitWorkspaceConfig)(nil),         // 36: kagent.config.v1.GitWorkspaceConfig
-	nil,                                // 37: kagent.config.v1.ADKModelConfig.HeadersEntry
-	nil,                                // 38: kagent.config.v1.ADKOllama.OptionsEntry
-	nil,                                // 39: kagent.config.v1.ADKHTTPConnectionParams.HeadersEntry
-	nil,                                // 40: kagent.config.v1.ADKSSEConnectionParams.HeadersEntry
-	nil,                                // 41: kagent.config.v1.ADKStdioMCPServerConfig.EnvEntry
-	nil,                                // 42: kagent.config.v1.ADKRemoteAgentConfig.HeadersEntry
-	(*durationpb.Duration)(nil),        // 43: google.protobuf.Duration
-	(*TokenPropagationConfig)(nil),     // 44: kagent.config.v1.TokenPropagationConfig
-	(*TelemetryConfig)(nil),            // 45: kagent.config.v1.TelemetryConfig
-	(*BuiltinToolsConfig)(nil),         // 46: kagent.config.v1.BuiltinToolsConfig
+	(*GitWorkspaceRepository)(nil),     // 37: kagent.config.v1.GitWorkspaceRepository
+	nil,                                // 38: kagent.config.v1.ADKModelConfig.HeadersEntry
+	nil,                                // 39: kagent.config.v1.ADKOllama.OptionsEntry
+	nil,                                // 40: kagent.config.v1.ADKHTTPConnectionParams.HeadersEntry
+	nil,                                // 41: kagent.config.v1.ADKSSEConnectionParams.HeadersEntry
+	nil,                                // 42: kagent.config.v1.ADKStdioMCPServerConfig.EnvEntry
+	nil,                                // 43: kagent.config.v1.ADKRemoteAgentConfig.HeadersEntry
+	(*durationpb.Duration)(nil),        // 44: google.protobuf.Duration
+	(*TokenPropagationConfig)(nil),     // 45: kagent.config.v1.TokenPropagationConfig
+	(*TelemetryConfig)(nil),            // 46: kagent.config.v1.TelemetryConfig
+	(*BuiltinToolsConfig)(nil),         // 47: kagent.config.v1.BuiltinToolsConfig
 }
 var file_kagent_config_v1_adk_proto_depIdxs = []int32{
 	35, // 0: kagent.config.v1.ADKConfig.runtime:type_name -> kagent.config.v1.ADKRuntimeConfig
@@ -3491,7 +3579,7 @@ var file_kagent_config_v1_adk_proto_depIdxs = []int32{
 	2,  // 11: kagent.config.v1.ADKAgentConfig.sub_agents:type_name -> kagent.config.v1.ADKAgentConfig
 	28, // 12: kagent.config.v1.ADKAgentConfig.output:type_name -> kagent.config.v1.ADKOutputConfig
 	0,  // 13: kagent.config.v1.ADKAgentConfig.mode:type_name -> kagent.config.v1.ADKAgentMode
-	37, // 14: kagent.config.v1.ADKModelConfig.headers:type_name -> kagent.config.v1.ADKModelConfig.HeadersEntry
+	38, // 14: kagent.config.v1.ADKModelConfig.headers:type_name -> kagent.config.v1.ADKModelConfig.HeadersEntry
 	4,  // 15: kagent.config.v1.ADKModelConfig.openai:type_name -> kagent.config.v1.ADKOpenAI
 	7,  // 16: kagent.config.v1.ADKModelConfig.azure_openai:type_name -> kagent.config.v1.ADKAzureOpenAI
 	8,  // 17: kagent.config.v1.ADKModelConfig.anthropic:type_name -> kagent.config.v1.ADKAnthropic
@@ -3503,26 +3591,26 @@ var file_kagent_config_v1_adk_proto_depIdxs = []int32{
 	16, // 23: kagent.config.v1.ADKModelConfig.sap_ai_core:type_name -> kagent.config.v1.ADKSAPAICore
 	17, // 24: kagent.config.v1.ADKModelConfig.foundry:type_name -> kagent.config.v1.ADKFoundry
 	9,  // 25: kagent.config.v1.ADKModelConfig.mistral:type_name -> kagent.config.v1.ADKMistral
-	43, // 26: kagent.config.v1.ADKOpenAI.timeout:type_name -> google.protobuf.Duration
+	44, // 26: kagent.config.v1.ADKOpenAI.timeout:type_name -> google.protobuf.Duration
 	5,  // 27: kagent.config.v1.ADKOpenAI.token_exchange:type_name -> kagent.config.v1.ADKTokenExchangeConfig
 	6,  // 28: kagent.config.v1.ADKTokenExchangeConfig.gdch_service_account:type_name -> kagent.config.v1.ADKGDCHTokenExchangeConfig
-	43, // 29: kagent.config.v1.ADKAnthropic.timeout:type_name -> google.protobuf.Duration
-	43, // 30: kagent.config.v1.ADKMistral.timeout:type_name -> google.protobuf.Duration
-	38, // 31: kagent.config.v1.ADKOllama.options:type_name -> kagent.config.v1.ADKOllama.OptionsEntry
+	44, // 29: kagent.config.v1.ADKAnthropic.timeout:type_name -> google.protobuf.Duration
+	44, // 30: kagent.config.v1.ADKMistral.timeout:type_name -> google.protobuf.Duration
+	39, // 31: kagent.config.v1.ADKOllama.options:type_name -> kagent.config.v1.ADKOllama.OptionsEntry
 	15, // 32: kagent.config.v1.ADKBedrock.guardrail:type_name -> kagent.config.v1.ADKBedrockGuardrail
-	43, // 33: kagent.config.v1.ADKBedrock.read_timeout:type_name -> google.protobuf.Duration
-	43, // 34: kagent.config.v1.ADKBedrock.connect_timeout:type_name -> google.protobuf.Duration
-	39, // 35: kagent.config.v1.ADKHTTPConnectionParams.headers:type_name -> kagent.config.v1.ADKHTTPConnectionParams.HeadersEntry
-	43, // 36: kagent.config.v1.ADKHTTPConnectionParams.timeout:type_name -> google.protobuf.Duration
-	43, // 37: kagent.config.v1.ADKHTTPConnectionParams.sse_read_timeout:type_name -> google.protobuf.Duration
-	40, // 38: kagent.config.v1.ADKSSEConnectionParams.headers:type_name -> kagent.config.v1.ADKSSEConnectionParams.HeadersEntry
-	43, // 39: kagent.config.v1.ADKSSEConnectionParams.timeout:type_name -> google.protobuf.Duration
-	43, // 40: kagent.config.v1.ADKSSEConnectionParams.sse_read_timeout:type_name -> google.protobuf.Duration
+	44, // 33: kagent.config.v1.ADKBedrock.read_timeout:type_name -> google.protobuf.Duration
+	44, // 34: kagent.config.v1.ADKBedrock.connect_timeout:type_name -> google.protobuf.Duration
+	40, // 35: kagent.config.v1.ADKHTTPConnectionParams.headers:type_name -> kagent.config.v1.ADKHTTPConnectionParams.HeadersEntry
+	44, // 36: kagent.config.v1.ADKHTTPConnectionParams.timeout:type_name -> google.protobuf.Duration
+	44, // 37: kagent.config.v1.ADKHTTPConnectionParams.sse_read_timeout:type_name -> google.protobuf.Duration
+	41, // 38: kagent.config.v1.ADKSSEConnectionParams.headers:type_name -> kagent.config.v1.ADKSSEConnectionParams.HeadersEntry
+	44, // 39: kagent.config.v1.ADKSSEConnectionParams.timeout:type_name -> google.protobuf.Duration
+	44, // 40: kagent.config.v1.ADKSSEConnectionParams.sse_read_timeout:type_name -> google.protobuf.Duration
 	18, // 41: kagent.config.v1.ADKHTTPMCPServerConfig.params:type_name -> kagent.config.v1.ADKHTTPConnectionParams
 	19, // 42: kagent.config.v1.ADKSSEMCPServerConfig.params:type_name -> kagent.config.v1.ADKSSEConnectionParams
-	41, // 43: kagent.config.v1.ADKStdioMCPServerConfig.env:type_name -> kagent.config.v1.ADKStdioMCPServerConfig.EnvEntry
-	42, // 44: kagent.config.v1.ADKRemoteAgentConfig.headers:type_name -> kagent.config.v1.ADKRemoteAgentConfig.HeadersEntry
-	43, // 45: kagent.config.v1.ADKRemoteAgentConfig.timeout:type_name -> google.protobuf.Duration
+	42, // 43: kagent.config.v1.ADKStdioMCPServerConfig.env:type_name -> kagent.config.v1.ADKStdioMCPServerConfig.EnvEntry
+	43, // 44: kagent.config.v1.ADKRemoteAgentConfig.headers:type_name -> kagent.config.v1.ADKRemoteAgentConfig.HeadersEntry
+	44, // 45: kagent.config.v1.ADKRemoteAgentConfig.timeout:type_name -> google.protobuf.Duration
 	24, // 46: kagent.config.v1.ADKMemoryConfig.embedding:type_name -> kagent.config.v1.ADKEmbeddingConfig
 	27, // 47: kagent.config.v1.ADKContextConfig.compaction:type_name -> kagent.config.v1.ADKCompressionConfig
 	3,  // 48: kagent.config.v1.ADKCompressionConfig.summarizer_model:type_name -> kagent.config.v1.ADKModelConfig
@@ -3532,14 +3620,15 @@ var file_kagent_config_v1_adk_proto_depIdxs = []int32{
 	32, // 52: kagent.config.v1.ADKPluginBundle.source:type_name -> kagent.config.v1.ADKPluginSource
 	33, // 53: kagent.config.v1.ADKPluginSource.git:type_name -> kagent.config.v1.ADKPluginGitSource
 	34, // 54: kagent.config.v1.ADKPluginSource.s3:type_name -> kagent.config.v1.ADKPluginS3Source
-	44, // 55: kagent.config.v1.ADKRuntimeConfig.token_propagation:type_name -> kagent.config.v1.TokenPropagationConfig
-	45, // 56: kagent.config.v1.ADKRuntimeConfig.telemetry:type_name -> kagent.config.v1.TelemetryConfig
-	46, // 57: kagent.config.v1.ADKRuntimeConfig.builtin_tools:type_name -> kagent.config.v1.BuiltinToolsConfig
-	58, // [58:58] is the sub-list for method output_type
-	58, // [58:58] is the sub-list for method input_type
-	58, // [58:58] is the sub-list for extension type_name
-	58, // [58:58] is the sub-list for extension extendee
-	0,  // [0:58] is the sub-list for field type_name
+	45, // 55: kagent.config.v1.ADKRuntimeConfig.token_propagation:type_name -> kagent.config.v1.TokenPropagationConfig
+	46, // 56: kagent.config.v1.ADKRuntimeConfig.telemetry:type_name -> kagent.config.v1.TelemetryConfig
+	47, // 57: kagent.config.v1.ADKRuntimeConfig.builtin_tools:type_name -> kagent.config.v1.BuiltinToolsConfig
+	37, // 58: kagent.config.v1.GitWorkspaceConfig.additional_repositories:type_name -> kagent.config.v1.GitWorkspaceRepository
+	59, // [59:59] is the sub-list for method output_type
+	59, // [59:59] is the sub-list for method input_type
+	59, // [59:59] is the sub-list for extension type_name
+	59, // [59:59] is the sub-list for extension extendee
+	0,  // [0:59] is the sub-list for field type_name
 }
 
 func init() { file_kagent_config_v1_adk_proto_init() }
@@ -3587,7 +3676,7 @@ func file_kagent_config_v1_adk_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_kagent_config_v1_adk_proto_rawDesc), len(file_kagent_config_v1_adk_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   42,
+			NumMessages:   43,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

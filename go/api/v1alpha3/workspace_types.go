@@ -9,10 +9,12 @@ import corev1 "k8s.io/api/core/v1"
 // An empty object selects an empty workspace.
 type WorkspaceSpec struct {
 	// Repositories selects the Git repositories to check out during preparation.
-	// Currently, at most one repository is supported. It is checked out directly
-	// into /data/workspace. An empty list leaves the workspace empty.
+	// The first repository is checked out directly into /data/workspace.
+	// Additional repositories require an explicit path and are checked out
+	// beside it under /data. At most 8 repositories are supported. An empty
+	// list leaves the workspace empty.
 	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=1
+	// +kubebuilder:validation:MaxItems=8
 	// +optional
 	Repositories []GitWorkspaceSource `json:"repositories,omitempty"`
 }
@@ -34,6 +36,15 @@ type GitWorkspaceSource struct {
 	// +kubebuilder:validation:MaxLength=256
 	// +required
 	Ref string `json:"ref"`
+	// Path is the checkout directory relative to /data. It is required for
+	// every repository after the first. The first repository is always checked
+	// out at /data/workspace; omit Path or set it to "workspace". Paths must be
+	// relative, must not contain "." or ".." segments, and must be unique and
+	// non-nested.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$`
+	// +kubebuilder:validation:MaxLength=255
+	// +optional
+	Path string `json:"path,omitempty"`
 	// CredentialRef selects a same-namespace Secret key containing the complete
 	// Git HTTPS Authorization value. Only golden preparation receives this grant.
 	// +kubebuilder:validation:XValidation:rule="has(self.name) && self.name != '' && self.key != '' && (!has(self.optional) || !self.optional)",message="credentialRef requires a Secret name and key and cannot be optional"

@@ -572,11 +572,25 @@ class ADKRuntimeConfig(_message.Message):
     def __init__(self, control_plane_url: _Optional[str] = ..., gateway_url: _Optional[str] = ..., name: _Optional[str] = ..., namespace: _Optional[str] = ..., log_level: _Optional[str] = ..., host: _Optional[str] = ..., port: _Optional[int] = ..., max_content_length: _Optional[int] = ..., token_propagation: _Optional[_Union[_config_pb2.TokenPropagationConfig, _Mapping]] = ..., telemetry: _Optional[_Union[_config_pb2.TelemetryConfig, _Mapping]] = ..., builtin_tools: _Optional[_Union[_config_pb2.BuiltinToolsConfig, _Mapping]] = ...) -> None: ...
 
 class GitWorkspaceConfig(_message.Message):
-    __slots__ = ("url", "ref", "authorization")
+    __slots__ = ("url", "ref", "authorization", "additional_repositories")
     URL_FIELD_NUMBER: _ClassVar[int]
     REF_FIELD_NUMBER: _ClassVar[int]
     AUTHORIZATION_FIELD_NUMBER: _ClassVar[int]
+    ADDITIONAL_REPOSITORIES_FIELD_NUMBER: _ClassVar[int]
     url: str
     ref: str
     authorization: bool
-    def __init__(self, url: _Optional[str] = ..., ref: _Optional[str] = ..., authorization: _Optional[bool] = ...) -> None: ...
+    additional_repositories: _containers.RepeatedCompositeFieldContainer[GitWorkspaceRepository]
+    def __init__(self, url: _Optional[str] = ..., ref: _Optional[str] = ..., authorization: _Optional[bool] = ..., additional_repositories: _Optional[_Iterable[_Union[GitWorkspaceRepository, _Mapping]]] = ...) -> None: ...
+
+class GitWorkspaceRepository(_message.Message):
+    __slots__ = ("url", "ref", "authorization", "path")
+    URL_FIELD_NUMBER: _ClassVar[int]
+    REF_FIELD_NUMBER: _ClassVar[int]
+    AUTHORIZATION_FIELD_NUMBER: _ClassVar[int]
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    url: str
+    ref: str
+    authorization: bool
+    path: str
+    def __init__(self, url: _Optional[str] = ..., ref: _Optional[str] = ..., authorization: _Optional[bool] = ..., path: _Optional[str] = ...) -> None: ...

@@ -185,9 +185,9 @@ func TestWorkspaceRejectsUnsupportedAndMissingInputs(t *testing.T) {
 		mutate func(*v1alpha3.Agent, *v1alpha3.Harness, *corev1.Secret)
 		want   string
 	}{
-		{"multiple repositories", func(a *v1alpha3.Agent, _ *v1alpha3.Harness, _ *corev1.Secret) {
+		{"missing path on second repository", func(a *v1alpha3.Agent, _ *v1alpha3.Harness, _ *corev1.Secret) {
 			a.Spec.Workspace.Repositories = append(a.Spec.Workspace.Repositories, v1alpha3.GitWorkspaceSource{URL: "https://github.com/org/other.git", Ref: "main"})
-		}, "at most one repository"},
+		}, "path"},
 		{"missing credential", func(_ *v1alpha3.Agent, _ *v1alpha3.Harness, s *corev1.Secret) { s.Data = nil }, "missing or empty"},
 		{"optional credential", func(a *v1alpha3.Agent, _ *v1alpha3.Harness, _ *corev1.Secret) {
 			a.Spec.Workspace.Repositories[0].CredentialRef.Optional = new(true)
@@ -252,6 +252,92 @@ func TestWorkspaceCredentialProvider(t *testing.T) {
 			require.ErrorContains(t, err, scenario.want)
 			require.Nil(t, config)
 			require.Empty(t, access.Credentials)
+			require.Empty(t, access.Destinations)
+		})
+	}
+}
+
+func TestSingleRepositoryCompiledOutputMatchesLegacy(t *testing.T) {
+	agent, template, harness, secret := workspaceInputs()
+	result, err := compiler(t, modelConfig(), template, harness, secret).CompileAgent(t.Context(), agent)
+	require.NoError(t, err)
+	var compiled struct {
+		Workspace json.RawMessage `json:"workspace"`
+	}
+	require.NoError(t, json.Unmarshal(result.ConfigJSON, &compiled))
+	require.JSONEq(t, `{"url":"https://github.com/org/repo.git","ref":"main","authorization":true}`, string(compiled.Workspace))
+	id, err := result.Digest()
+	require.NoError(t, err)
+	require.Equal(t, "8cbde0ad877d64e01536da2486be493e873efc4f0e11e214a157228f0fc63cc7", id.String())
+}
+
+func TestWorkspaceCompilesMultipleRepositories(t *testing.T) {
+	agent, template, harness, secret := workspaceInputs()
+	secondSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "other-git", Namespace: "test"}, Data: map[string][]byte{"token": []byte("Bearer other-token")}}
+	agent.Spec.Workspace.Repositories = append(agent.Spec.Workspace.Repositories, v1alpha3.GitWorkspaceSource{
+		URL:  "https://git.example.com/org/other.git",
+		Ref:  "release",
+		Path: "services/other",
+		CredentialRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "other-git"},
+			Key:                  "token",
+		},
+	})
+	original := agent.DeepCopy()
+	result, err := compiler(t, modelConfig(), template, harness, secret, secondSecret).CompileAgent(t.Context(), agent)
+	require.NoError(t, err)
+	require.Equal(t, original, agent)
+	var compiled struct {
+		Workspace *configv1.GitWorkspaceConfig `json:"workspace"`
+	}
+	require.NoError(t, json.Unmarshal(result.ConfigJSON, &compiled))
+	require.Equal(t, "https://github.com/org/repo.git", compiled.Workspace.GetUrl())
+	require.Equal(t, "main", compiled.Workspace.GetRef())
+	require.True(t, compiled.Workspace.GetAuthorization())
+	require.Len(t, compiled.Workspace.GetAdditionalRepositories(), 1)
+	additional := compiled.Workspace.GetAdditionalRepositories()[0]
+	require.Equal(t, "https://git.example.com/org/other.git", additional.GetUrl())
+	require.Equal(t, "release", additional.GetRef())
+	require.Equal(t, "services/other", additional.GetPath())
+	require.True(t, additional.GetAuthorization())
+	require.Equal(t, []string{"https://git.example.com:443", "https://github.com:443"}, result.GoldenAccess.Destinations)
+	require.Len(t, result.GoldenAccess.Credentials, 2)
+	require.Equal(t, "https://git.example.com:443", result.GoldenAccess.Credentials[0].Origin)
+	require.Equal(t, "https://github.com:443", result.GoldenAccess.Credentials[1].Origin)
+	require.NotContains(t, string(result.ConfigJSON), "private-token")
+	require.NotContains(t, string(result.ConfigJSON), "other-token")
+}
+
+func TestWorkspaceRejectsInvalidRepositoryPaths(t *testing.T) {
+	first := v1alpha3.GitWorkspaceSource{URL: "https://github.com/org/repo.git", Ref: "main"}
+	extra := func(path string) v1alpha3.GitWorkspaceSource {
+		return v1alpha3.GitWorkspaceSource{URL: "https://github.com/org/other.git", Ref: "main", Path: path}
+	}
+	tooMany := []v1alpha3.GitWorkspaceSource{first}
+	for _, path := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+		tooMany = append(tooMany, extra(path))
+	}
+	for _, test := range []struct {
+		name         string
+		repositories []v1alpha3.GitWorkspaceSource
+		want         string
+	}{
+		{"first path is not workspace", []v1alpha3.GitWorkspaceSource{{URL: first.URL, Ref: first.Ref, Path: "other"}}, "first repository"},
+		{"missing path", []v1alpha3.GitWorkspaceSource{first, extra("")}, "path"},
+		{"absolute path", []v1alpha3.GitWorkspaceSource{first, extra("/other")}, "path"},
+		{"traversal", []v1alpha3.GitWorkspaceSource{first, extra("../other")}, "path"},
+		{"duplicate workspace", []v1alpha3.GitWorkspaceSource{first, extra("workspace")}, "reserved"},
+		{"duplicate", []v1alpha3.GitWorkspaceSource{first, extra("repo"), extra("repo")}, "duplicated"},
+		{"nested", []v1alpha3.GitWorkspaceSource{first, extra("repo"), extra("repo/inner")}, "nested"},
+		{"over the bound", tooMany, "at most 8"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			secrets := krttest.GetMockCollection[*corev1.Secret](krttest.NewMock(t, []any{
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "git", Namespace: "test"}, Data: map[string][]byte{"authorization": []byte("Bearer private-token")}},
+			}))
+			config, access, err := translator.CompileWorkspace(krt.TestingDummyContext{}, secrets, "test", &v1alpha3.WorkspaceSpec{Repositories: test.repositories})
+			require.ErrorContains(t, err, test.want)
+			require.Nil(t, config)
 			require.Empty(t, access.Destinations)
 		})
 	}

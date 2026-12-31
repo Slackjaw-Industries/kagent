@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -31,16 +32,36 @@ import (
 // StartupTimeout bounds checkout and fits inside the platform wakeup probe.
 const StartupTimeout = 3 * time.Minute
 
+// MaxRepositories is the maximum number of repositories in one workspace.
+const MaxRepositories = 8
+
 const stateDirectory = ".kagent-workspace"
 
+const workspaceDirectory = "workspace"
+
 var commitPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+
+var repositoryPathPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$`)
 
 var diagnosticURLPattern = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s]+`)
 
 type receipt struct {
-	Version int    `json:"version"`
-	Input   string `json:"input"`
-	Commit  string `json:"commit"`
+	Version      int                 `json:"version"`
+	Input        string              `json:"input"`
+	Commit       string              `json:"commit,omitempty"`
+	Repositories []repositoryReceipt `json:"repositories,omitempty"`
+}
+
+type repositoryReceipt struct {
+	Path   string `json:"path"`
+	Commit string `json:"commit"`
+}
+
+type workspaceRepository struct {
+	path          string
+	url           string
+	ref           string
+	authorization bool
 }
 
 // Path is the repository root shared by a runtime and its subagents.
@@ -51,19 +72,81 @@ func Validate(config *configv1.GitWorkspaceConfig) error {
 	if config == nil {
 		return nil
 	}
+	if _, err := configuredRepositories(config); err != nil {
+		return err
+	}
 	if err := protovalidate.Validate(config); err != nil {
 		return fmt.Errorf("invalid workspace source: %w", err)
 	}
-	u, err := url.Parse(config.Url)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || strings.Contains(u.Hostname(), "*") || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(config.Url, "\\\x00\r\n#") {
+	if err := validateSource(config.Url, config.Ref); err != nil {
+		return err
+	}
+	for index, additional := range config.GetAdditionalRepositories() {
+		if err := validateSource(additional.GetUrl(), additional.GetRef()); err != nil {
+			return fmt.Errorf("workspace repository %d: %w", index+2, err)
+		}
+	}
+	return nil
+}
+
+func validateSource(sourceURL, ref string) error {
+	u, err := url.Parse(sourceURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || strings.Contains(u.Hostname(), "*") || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(sourceURL, "\\\x00\r\n#") {
 		return fmt.Errorf("workspace URL must be HTTPS without credentials, a query, or a fragment")
 	}
-	for part := range strings.SplitSeq(config.Ref, "/") {
+	for part := range strings.SplitSeq(ref, "/") {
 		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".") || strings.HasSuffix(part, ".lock") || strings.Contains(part, "..") {
 			return fmt.Errorf("workspace ref must be a branch, tag, or full commit")
 		}
 	}
 	return nil
+}
+
+func configuredRepositories(config *configv1.GitWorkspaceConfig) ([]workspaceRepository, error) {
+	if config == nil {
+		return nil, nil
+	}
+	additional := config.GetAdditionalRepositories()
+	if len(additional)+1 > MaxRepositories {
+		return nil, fmt.Errorf("workspace supports at most %d repositories", MaxRepositories)
+	}
+	repositories := make([]workspaceRepository, 0, len(additional)+1)
+	repositories = append(repositories, workspaceRepository{
+		path:          workspaceDirectory,
+		url:           config.GetUrl(),
+		ref:           config.GetRef(),
+		authorization: config.GetAuthorization(),
+	})
+	for index, item := range additional {
+		repositoryPath := item.GetPath()
+		if repositoryPath == "" {
+			return nil, fmt.Errorf("workspace repository %d path is required", index+2)
+		}
+		if !repositoryPathPattern.MatchString(repositoryPath) {
+			return nil, fmt.Errorf("workspace repository path %q must be a relative path without '.' or '..' segments", repositoryPath)
+		}
+		if repositoryPath == workspaceDirectory {
+			return nil, fmt.Errorf("workspace repository path %q is reserved for the first repository", repositoryPath)
+		}
+		if repositoryPath == stateDirectory || strings.HasPrefix(repositoryPath, stateDirectory+"/") {
+			return nil, fmt.Errorf("workspace repository path %q is reserved", repositoryPath)
+		}
+		for _, existing := range repositories {
+			if repositoryPath == existing.path {
+				return nil, fmt.Errorf("workspace repository path %q is duplicated", repositoryPath)
+			}
+			if strings.HasPrefix(repositoryPath, existing.path+"/") || strings.HasPrefix(existing.path, repositoryPath+"/") {
+				return nil, fmt.Errorf("workspace repository paths %q and %q are nested", existing.path, repositoryPath)
+			}
+		}
+		repositories = append(repositories, workspaceRepository{
+			path:          repositoryPath,
+			url:           item.GetUrl(),
+			ref:           item.GetRef(),
+			authorization: item.GetAuthorization(),
+		})
+	}
+	return repositories, nil
 }
 
 // Initialize prepares a fresh workspace once. Completion is stored outside the
@@ -78,6 +161,10 @@ func Initialize(ctx context.Context, dataDir string, config *configv1.GitWorkspa
 	}
 	if !filepath.IsAbs(dataDir) {
 		return fmt.Errorf("workspace data directory must be absolute")
+	}
+	repositories, err := configuredRepositories(config)
+	if err != nil {
+		return err
 	}
 	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(config)
 	if err != nil {
@@ -98,25 +185,40 @@ func Initialize(ctx context.Context, dataDir string, config *configv1.GitWorkspa
 	prepared := filepath.Join(state, "prepared.json")
 	ctx, cancel := context.WithTimeout(ctx, StartupTimeout)
 	defer cancel()
-	staging := filepath.Join(state, "staging")
-	destination := Path(dataDir)
+	stagingRoot := filepath.Join(state, "staging")
+	destinations := make([]string, len(repositories))
+	for index, repo := range repositories {
+		destinations[index] = filepath.Join(dataDir, filepath.FromSlash(repo.path))
+	}
 	if _, err := readReceipt(prepared, input); errors.Is(err, os.ErrNotExist) {
-		if err := requireEmpty(destination); err != nil {
-			return err
+		for _, destination := range destinations {
+			if err := requireEmpty(destination); err != nil {
+				return err
+			}
 		}
 		// This path is owned exclusively by unfinished initialization. Never
-		// remove the published checkout when recovering a partial fetch.
-		if err := os.RemoveAll(staging); err != nil {
+		// remove a published checkout when recovering a partial fetch.
+		if err := os.RemoveAll(stagingRoot); err != nil {
 			return fmt.Errorf("remove incomplete workspace staging: %w", err)
 		}
-		if err := os.Mkdir(staging, 0o755); err != nil {
+		if err := os.MkdirAll(stagingRoot, 0o755); err != nil {
 			return fmt.Errorf("create workspace staging: %w", err)
 		}
-		commit, err := checkout(ctx, staging, config)
-		if err != nil {
-			return err
+		commits := make([]string, len(repositories))
+		for index, repo := range repositories {
+			stage := stagingDirectory(stagingRoot, len(repositories), index)
+			if len(repositories) > 1 {
+				if err := os.Mkdir(stage, 0o755); err != nil {
+					return fmt.Errorf("create workspace staging: %w", err)
+				}
+			}
+			commit, err := checkout(ctx, stage, &configv1.GitWorkspaceConfig{Url: repo.url, Ref: repo.ref, Authorization: repo.authorization})
+			if err != nil {
+				return err
+			}
+			commits[index] = commit
 		}
-		data, err := json.Marshal(receipt{Version: 1, Input: input, Commit: commit})
+		data, err := json.Marshal(newReceipt(input, repositories, commits))
 		if err != nil {
 			return fmt.Errorf("encode workspace receipt: %w", err)
 		}
@@ -129,28 +231,43 @@ func Initialize(ctx context.Context, dataDir string, config *configv1.GitWorkspa
 	} else if err != nil {
 		return err
 	}
-	if info, err := os.Lstat(staging); err == nil {
-		if !info.IsDir() {
-			return fmt.Errorf("workspace staging must be a directory, not a symlink")
+	saved, err := readReceipt(prepared, input)
+	if err != nil {
+		return err
+	}
+	for index, repo := range repositories {
+		stage := stagingDirectory(stagingRoot, len(repositories), index)
+		destination := destinations[index]
+		commit, ok := saved.commitFor(repo.path, len(repositories))
+		if !ok {
+			return fmt.Errorf("workspace receipt is missing repository %q", repo.path)
 		}
-		if err := verifyPreparedCommit(ctx, staging, prepared, input); err != nil {
-			return err
-		}
-		if err := requireEmpty(destination); err != nil {
-			return err
-		}
-		if err := os.Remove(destination); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove empty workspace directory: %w", err)
-		}
-		if err := os.Rename(staging, destination); err != nil {
-			return fmt.Errorf("publish workspace checkout: %w", err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("inspect workspace staging: %w", err)
-	} else {
-		// A crash may have interrupted completion after the directory rename.
-		if err := verifyPreparedCommit(ctx, destination, prepared, input); err != nil {
-			return err
+		if info, err := os.Lstat(stage); err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("workspace staging must be a directory, not a symlink")
+			}
+			if err := verifyPreparedCommit(ctx, stage, commit); err != nil {
+				return err
+			}
+			if err := requireEmpty(destination); err != nil {
+				return err
+			}
+			if err := os.Remove(destination); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("remove empty workspace directory: %w", err)
+			}
+			if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+				return fmt.Errorf("create workspace parent directory: %w", err)
+			}
+			if err := os.Rename(stage, destination); err != nil {
+				return fmt.Errorf("publish workspace checkout: %w", err)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("inspect workspace staging: %w", err)
+		} else {
+			// A crash may have interrupted completion after the directory rename.
+			if err := verifyPreparedCommit(ctx, destination, commit); err != nil {
+				return err
+			}
 		}
 	}
 	if err := os.Rename(prepared, complete); err != nil {
@@ -159,16 +276,45 @@ func Initialize(ctx context.Context, dataDir string, config *configv1.GitWorkspa
 	return nil
 }
 
-func verifyPreparedCommit(ctx context.Context, directory, prepared, input string) error {
-	saved, err := readReceipt(prepared, input)
-	if err != nil {
-		return err
+func stagingDirectory(root string, count, index int) string {
+	if count == 1 {
+		return root
 	}
+	return filepath.Join(root, strconv.Itoa(index))
+}
+
+func newReceipt(input string, repositories []workspaceRepository, commits []string) receipt {
+	result := receipt{Version: 1, Input: input, Commit: commits[0]}
+	if len(repositories) > 1 {
+		result.Repositories = make([]repositoryReceipt, len(repositories))
+		for index, repo := range repositories {
+			result.Repositories[index] = repositoryReceipt{Path: repo.path, Commit: commits[index]}
+		}
+	}
+	return result
+}
+
+func (r receipt) commitFor(path string, count int) (string, bool) {
+	if len(r.Repositories) == 0 {
+		if count == 1 {
+			return r.Commit, true
+		}
+		return "", false
+	}
+	for _, item := range r.Repositories {
+		if item.Path == path {
+			return item.Commit, true
+		}
+	}
+	return "", false
+}
+
+func verifyPreparedCommit(ctx context.Context, directory, commit string) error {
 	head, err := git(ctx, directory, "rev-parse", "HEAD")
 	if err != nil {
 		return fmt.Errorf("verify unfinished workspace: %w", err)
 	}
-	if strings.TrimSpace(string(head)) != saved.Commit {
+	if strings.TrimSpace(string(head)) != commit {
 		return fmt.Errorf("workspace does not match unfinished initialization")
 	}
 	return nil
@@ -193,7 +339,7 @@ func readReceipt(path, input string) (receipt, error) {
 	if err != nil {
 		return receipt{}, fmt.Errorf("inspect workspace receipt: %w", err)
 	}
-	if !info.Mode().IsRegular() || info.Size() > 1024 {
+	if !info.Mode().IsRegular() || info.Size() > 16*1024 {
 		return receipt{}, fmt.Errorf("workspace receipt must be a small regular file")
 	}
 	data, err := os.ReadFile(path)
@@ -204,8 +350,24 @@ func readReceipt(path, input string) (receipt, error) {
 	if err := json.Unmarshal(data, &value); err != nil {
 		return receipt{}, fmt.Errorf("decode workspace receipt: %w", err)
 	}
-	if value.Version != 1 || value.Input != input || !commitPattern.MatchString(value.Commit) {
+	if value.Version != 1 || value.Input != input {
 		return receipt{}, fmt.Errorf("workspace receipt conflicts with the configured source")
+	}
+	if len(value.Repositories) == 0 {
+		if !commitPattern.MatchString(value.Commit) {
+			return receipt{}, fmt.Errorf("workspace receipt conflicts with the configured source")
+		}
+		return value, nil
+	}
+	if len(value.Repositories) > MaxRepositories || !commitPattern.MatchString(value.Commit) {
+		return receipt{}, fmt.Errorf("workspace receipt conflicts with the configured source")
+	}
+	seen := make(map[string]struct{}, len(value.Repositories))
+	for _, item := range value.Repositories {
+		if _, duplicate := seen[item.Path]; duplicate || !repositoryPathPattern.MatchString(item.Path) || !commitPattern.MatchString(item.Commit) {
+			return receipt{}, fmt.Errorf("workspace receipt conflicts with the configured source")
+		}
+		seen[item.Path] = struct{}{}
 	}
 	return value, nil
 }

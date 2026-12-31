@@ -458,9 +458,12 @@ message ADKRuntimeConfig {
   BuiltinToolsConfig builtin_tools = 11;
 }
 
-// GitWorkspaceConfig initializes a private repository before golden readiness.
+// GitWorkspaceConfig initializes private repositories before golden readiness.
 // It contains no credentials. Authorization is an inert header replaced by the
-// golden actor's egress gateway. Restored instances reuse the saved checkout.
+// golden actor's egress gateway. Restored instances reuse the saved checkouts.
+// The first repository is described by url, ref, and authorization and is
+// checked out directly into /data/workspace. Additional repositories are
+// checked out beside it under /data, each at its explicit path.
 message GitWorkspaceConfig {
   string url = 1 [(buf.validate.field).string = {
     min_len: 1
@@ -473,4 +476,26 @@ message GitWorkspaceConfig {
     pattern: "^[A-Za-z0-9][A-Za-z0-9._/-]*$"
   }];
   bool authorization = 3;
+  repeated GitWorkspaceRepository additional_repositories = 4 [(buf.validate.field).repeated.max_items = 7];
+}
+
+// GitWorkspaceRepository is an additional repository checked out beside the
+// first repository at /data/workspace.
+message GitWorkspaceRepository {
+  string url = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 2048
+    prefix: "https://"
+  }];
+  string ref = 2 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 256
+    pattern: "^[A-Za-z0-9][A-Za-z0-9._/-]*$"
+  }];
+  bool authorization = 3;
+  string path = 4 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 255
+    pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$"
+  }];
 }
